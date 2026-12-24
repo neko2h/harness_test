@@ -7,6 +7,8 @@ from typing import Protocol
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from .usage import TokenUsage
+
 
 @dataclass(frozen=True)
 class ToolCall:
@@ -14,15 +16,25 @@ class ToolCall:
     name: str
     arguments: object
 
+    @property
+    def reason(self) -> str:
+        value = self.arguments.get("reason") if isinstance(self.arguments, dict) else None
+        return " ".join(value.split()) if isinstance(value, str) else ""
+
+    @property
+    def tool_arguments(self) -> dict | None:
+        if not isinstance(self.arguments, dict):
+            return None
+        return {key: value for key, value in self.arguments.items() if key != "reason"}
+
 
 @dataclass
 class Reply:
     text: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
-    input_tokens: int = 0
-    output_tokens: int = 0
     stop_reason: str = "end"
     reasoning_content: str | None = None
+    usage: TokenUsage | None = None
 
     def as_message(self) -> dict:
         message: dict = {"role": "assistant", "content": self.text}
@@ -48,6 +60,20 @@ class LLMError(RuntimeError):
 class LLM(Protocol):
     def complete(self, system: str, messages: list[dict], tools: list[dict] | None = None,
                  max_tokens: int = 1024) -> Reply: ...
+
+
+def complete_with_usage(
+    llm: LLM, system: str, messages: list[dict], *, tools: list[dict] | None, max_tokens: int,
+    on_usage: Callable[[TokenUsage | None], None] | None,
+) -> Reply:
+    usage = None
+    try:
+        reply = llm.complete(system, messages, tools=tools, max_tokens=max_tokens)
+        usage = reply.usage
+        return reply
+    finally:
+        if on_usage is not None:
+            on_usage(usage)
 
 
 class DeepSeekLLM:
@@ -88,15 +114,31 @@ class DeepSeekLLM:
                 calls = [self._parse_call(call) for call in message.get("tool_calls") or []]
             except (ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
                 raise LLMError("Не удалось разобрать ответ DeepSeek.") from exc
-        usage = data.get("usage") or {}
         return Reply(
             text=message.get("content") or "",
             tool_calls=calls,
-            input_tokens=usage.get("prompt_tokens", 0),
-            output_tokens=usage.get("completion_tokens", 0),
             stop_reason=choice.get("finish_reason") or "end",
             reasoning_content=message.get("reasoning_content"),
+            usage=self._parse_usage(data.get("usage")),
         )
+
+    @staticmethod
+    def _parse_usage(usage: object) -> TokenUsage | None:
+        if not isinstance(usage, dict):
+            return None
+        input_tokens = usage.get("prompt_tokens")
+        output_tokens = usage.get("completion_tokens")
+        if not isinstance(input_tokens, int) or not isinstance(output_tokens, int):
+            return None
+        cached = usage.get("prompt_cache_hit_tokens")
+        if not isinstance(cached, int):
+            details = usage.get("prompt_tokens_details")
+            cached = details.get("cached_tokens") if isinstance(details, dict) else None
+        if not isinstance(cached, int):
+            uncached = usage.get("prompt_cache_miss_tokens")
+            cached = input_tokens - uncached if isinstance(uncached, int) else None
+        cache_count = cached if isinstance(cached, int) and 0 <= cached <= input_tokens else None
+        return TokenUsage(input_tokens, output_tokens, cache_count)
 
     @staticmethod
     def _parse_call(call: dict) -> ToolCall:
@@ -132,15 +174,9 @@ class ScriptedLLM:
 
     def complete(self, system, messages, tools=None, max_tokens=1024) -> Reply:
         try:
-            reply = self._script(system, messages, tools) if callable(self._script) else next(self._script)
+            return self._script(system, messages, tools) if callable(self._script) else next(self._script)
         except StopIteration as exc:
             raise LLMError("Сценарий демо закончился.") from exc
-        if not reply.input_tokens:
-            text = system + json.dumps(messages, ensure_ascii=False)
-            reply.input_tokens = max(1, len(text) // 4)
-        if not reply.output_tokens and reply.text:
-            reply.output_tokens = max(1, len(reply.text) // 4)
-        return reply
 
     def stream_text(self, system: str, messages: list[dict], max_tokens: int = 1024) -> Iterator[str]:
         reply = self.complete(system, messages, max_tokens=max_tokens)

@@ -7,6 +7,7 @@ from typing import get_origin, get_type_hints
 
 
 _JSON_TYPES = {str: "string", int: "integer", float: "number", bool: "boolean", list: "array", dict: "object"}
+MAX_TOOL_REASON_LENGTH = 300
 _ALLOWED_VALUES = {
     "string": (str,), "integer": (int,), "number": (int, float),
     "boolean": (bool,), "array": (list,), "object": (dict,),
@@ -21,29 +22,44 @@ class Tool:
     fn: Callable[..., str]
 
     def schema(self) -> dict:
-        return {"name": self.name, "description": self.description, "parameters": self.parameters}
+        parameters = {
+            **self.parameters,
+            "properties": {
+                **self.parameters["properties"],
+                "reason": {
+                    "type": "string", "minLength": 1, "maxLength": MAX_TOOL_REASON_LENGTH,
+                    "description": "Коротко объясни пользователю цель этого вызова в контексте его задачи.",
+                },
+            },
+            "required": [*self.parameters["required"], "reason"],
+        }
+        return {"name": self.name, "description": self.description, "parameters": parameters}
 
 
-def make_tool(fn: Callable[..., str], description: str, *, params: dict[str, str] | None = None) -> Tool:
+def make_tool(
+    fn: Callable[..., str], description: str, *, params: dict[str, str] | None = None, name: str | None = None,
+) -> Tool:
     """Строит JSON Schema из именованных параметров Python-функции."""
     annotations = get_type_hints(fn)
     descriptions = params or {}
     properties = {}
     required = []
-    for name, argument in inspect.signature(fn).parameters.items():
+    for parameter, argument in inspect.signature(fn).parameters.items():
+        if parameter == "reason":
+            raise TypeError("Имя reason зарезервировано для цели вызова инструмента.")
         if argument.kind not in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY):
-            raise TypeError(f"Параметр {name!r} должен поддерживать передачу по имени.")
-        annotation = annotations.get(name, str)
+            raise TypeError(f"Параметр {parameter!r} должен поддерживать передачу по имени.")
+        annotation = annotations.get(parameter, str)
         kind = get_origin(annotation) or annotation
         if kind not in _JSON_TYPES:
-            raise TypeError(f"Тип параметра {name!r} не поддерживается: {annotation!r}.")
-        properties[name] = {"type": _JSON_TYPES[kind]}
-        if name in descriptions:
-            properties[name]["description"] = descriptions[name]
+            raise TypeError(f"Тип параметра {parameter!r} не поддерживается: {annotation!r}.")
+        properties[parameter] = {"type": _JSON_TYPES[kind]}
+        if parameter in descriptions:
+            properties[parameter]["description"] = descriptions[parameter]
         if argument.default is inspect.Parameter.empty:
-            required.append(name)
+            required.append(parameter)
     parameters = {"type": "object", "properties": properties, "required": required, "additionalProperties": False}
-    return Tool(fn.__name__, description, parameters, fn)
+    return Tool(name or fn.__name__, description, parameters, fn)
 
 
 def validate_args(tool: Tool, arguments: dict) -> None:

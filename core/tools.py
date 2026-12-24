@@ -3,10 +3,14 @@
 import os
 import re
 import subprocess
+from contextlib import contextmanager
+from fcntl import LOCK_EX, flock
 from pathlib import Path
+from stat import S_IMODE, S_ISREG
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
+from .project_scope import PRIVATE_NAMES, ProjectScope
 from .tool_spec import Tool, make_tool
 
 
@@ -51,22 +55,32 @@ def make_curl_tool() -> Tool:
     )
 
 
-def make_file_tools(root: Path) -> list[Tool]:
+def make_file_tools(
+    root: Path, *, exclude: tuple[Path, ...] = (), project_scope: ProjectScope | None = None,
+) -> list[Tool]:
     """Создаёт инструменты для работы с файлами в пределах заданной папки."""
     root = Path(root).resolve()
+    excluded = {path for entry in exclude for path in (entry.absolute(), entry.resolve())}
     root.mkdir(parents=True, exist_ok=True)
+
+    def is_private(path: Path) -> bool:
+        return bool(PRIVATE_NAMES.intersection(path.relative_to(root).parts)) or any(
+            path.is_relative_to(entry) for entry in excluded
+        )
 
     def resolve(path: str) -> Path:
         destination = (root / path).resolve()
         if not destination.is_relative_to(root):
             raise PermissionError(f"Путь {path!r} выходит за пределы рабочей папки.")
+        if is_private(destination):
+            raise PermissionError(f"Путь {path!r} зарезервирован приложением.")
         return destination
 
     def list_files(path: str = ".") -> str:
         directory = resolve(path)
         entries = []
         for entry in sorted(directory.iterdir()):
-            if entry.is_symlink():
+            if is_private(entry) or entry.is_symlink():
                 continue
             relative_path = entry.relative_to(root).as_posix()
             if entry.is_dir():
@@ -75,40 +89,102 @@ def make_file_tools(root: Path) -> list[Tool]:
                 entries.append(relative_path)
         return "\n".join(entries) or "(пусто)"
 
-    def read_file(path: str) -> str:
+    def read_file(path: str, offset: int = 1, limit: int = 0) -> str:
+        if offset < 1 or limit < 0:
+            raise ValueError("Номер первой строки должен быть положительным, число строк — неотрицательным.")
         file_path = resolve(path)
         if not file_path.is_file():
             raise ValueError(f"'{path}' не является обычным файлом.")
 
-        limit = 20_000
-        with file_path.open(encoding="utf-8") as file:
-            text = file.read(limit + 1)
-        if len(text) > limit:
-            return text[:limit] + "\n…[обрезано]"
-        return text
+        remaining = 20_000
+        lines: list[str] = []
+        with file_path.open(encoding="utf-8", newline="") as file:
+            for _ in range(offset - 1):
+                if not file.readline():
+                    return ""
+            while not limit or len(lines) < limit:
+                line = file.readline(remaining + 1)
+                if not line:
+                    break
+                lines.append(line[:remaining])
+                remaining -= len(line)
+                if remaining < 0:
+                    lines.append("\n…[обрезано]")
+                    break
+        return "".join(lines)
 
     def resolve_destination(path: str) -> Path:
         requested = Path(path)
         if requested.name in {"", ".."}:
             raise ValueError("Укажи имя нового файла или папки.")
-        return resolve(str(requested.parent)) / requested.name
+        destination = resolve(str(requested.parent)) / requested.name
+        if is_private(destination):
+            raise PermissionError(f"Путь {path!r} зарезервирован приложением.")
+        return destination
+
+    def changed(path: Path) -> str:
+        return project_scope.observe_change(path) if project_scope is not None else ""
 
     def create_dir(path: str) -> str:
         destination = resolve_destination(path)
         destination.mkdir()
-        return f"Создана папка {destination.relative_to(root).as_posix()}."
+        return f"Создана папка {destination.relative_to(root).as_posix()}." + changed(destination)
 
-    def create_file(path: str, content: str = "") -> str:
-        destination = resolve_destination(path)
+    @contextmanager
+    def locked_file(destination: Path):
+        descriptor = os.open(destination, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, encoding="utf-8", newline="") as file:
+            flock(file, LOCK_EX)
+            snapshot = os.fstat(file.fileno())
+            if not S_ISREG(snapshot.st_mode):
+                raise ValueError("Инструмент принимает только обычные файлы.")
+            yield file, snapshot
 
-        # Публикуем готовый файл целиком. os.link отклоняет занятое имя.
+    def publish_text(destination: Path, content: str, previous: os.stat_result | None = None) -> None:
         with TemporaryDirectory(dir=destination.parent) as temporary_dir:
             temporary_file = Path(temporary_dir) / "content"
-            temporary_file.write_text(content, encoding="utf-8")
-            os.link(temporary_file, destination)
-        return f"Создан файл {destination.relative_to(root).as_posix()}."
+            temporary_file.write_text(content, encoding="utf-8", newline="")
+            if previous is None:
+                os.link(temporary_file, destination)
+                return
 
-    def grep(pattern: str) -> str:
+            temporary_file.chmod(S_IMODE(previous.st_mode) & 0o777)
+            current = destination.lstat()
+            if not os.path.samestat(previous, current) or current.st_ctime_ns != previous.st_ctime_ns:
+                raise ValueError("Файл изменился после чтения. Прочитай его заново и повтори правку.")
+            temporary_file.replace(destination)
+
+    def write_file(path: str, content: str, overwrite: bool = False) -> str:
+        destination = resolve_destination(path)
+        try:
+            publish_text(destination, content)
+        except FileExistsError:
+            if not overwrite:
+                raise FileExistsError("Файл уже существует. Используй Edit или явно укажи overwrite=true.") from None
+            with locked_file(destination) as (_, snapshot):
+                publish_text(destination, content, snapshot)
+            return f"Перезаписан файл {destination.relative_to(root).as_posix()}." + changed(destination)
+        return f"Создан файл {destination.relative_to(root).as_posix()}." + changed(destination)
+
+    def edit_file(path: str, old_string: str, new_string: str, replace_all: bool = False) -> str:
+        if not old_string or old_string == new_string:
+            raise ValueError("Укажи непустой исходный фрагмент и отличающийся текст замены.")
+        destination = resolve_destination(path)
+        with locked_file(destination) as (file, snapshot):
+            content = file.read()
+            matches = content.count(old_string)
+            if not matches:
+                raise ValueError("Исходный фрагмент не найден. Прочитай актуальное содержимое через Read.")
+            if matches > 1 and not replace_all:
+                raise ValueError("Найдено несколько совпадений. Уточни фрагмент или укажи replace_all=true.")
+            updated = content.replace(old_string, new_string)
+            publish_text(destination, updated, snapshot)
+        return f"Файл {destination.relative_to(root).as_posix()} обновлён. Заменено фрагментов: {matches}." + changed(destination)
+
+    def grep(pattern: str, path: str = ".") -> str:
+        directory_path = resolve(path)
+        if not directory_path.is_dir():
+            raise ValueError(f"{path!r} не является папкой.")
         regex = re.compile(pattern)
         results = []
         errors = []
@@ -117,15 +193,15 @@ def make_file_tools(root: Path) -> list[Tool]:
             path = Path(exc.filename).relative_to(root) if exc.filename else Path(".")
             errors.append(f"Ошибка обхода {path}: {exc.strerror or exc}")
 
-        paths = (
-            Path(directory) / name
-            for directory, _, names in os.walk(root, onerror=report_walk_error)
-            for name in names
-        )
-        for path in sorted(paths):
-            if path.is_symlink() or not path.is_file():
+        paths = []
+        for directory, subdirectories, names in os.walk(directory_path, onerror=report_walk_error):
+            folder = Path(directory)
+            subdirectories[:] = [name for name in subdirectories if not is_private(folder / name)]
+            paths.extend(folder / name for name in names if not is_private(folder / name))
+        for file_path in sorted(paths):
+            if file_path.is_symlink() or not file_path.is_file():
                 continue
-            relative_path = path.relative_to(root).as_posix()
+            relative_path = file_path.relative_to(root).as_posix()
             try:
                 with resolve(relative_path).open(encoding="utf-8") as file:
                     for number, line in enumerate(file, start=1):
@@ -156,8 +232,11 @@ def make_file_tools(root: Path) -> list[Tool]:
             "Ищет текст по регулярному выражению Python в файлах рабочей папки и её подпапок. "
             "Используй, чтобы найти упоминания, определения и другие строки по содержимому. "
             "Возвращает до 100 совпавших строк в формате путь:номер строки:фрагмент. "
-            "Если нужно прочитать файл по известному пути, используй read_file.",
-            params={"pattern": "Регулярное выражение для поиска в каждой строке, например 'TODO|FIXME'."},
+            "Если нужно прочитать файл по известному пути, используй Read.",
+            params={
+                "pattern": "Регулярное выражение для поиска в каждой строке, например 'TODO|FIXME'.",
+                "path": "Путь к папке поиска от корня репозитория.",
+            },
         ),
         make_tool(
             list_files,
@@ -168,9 +247,13 @@ def make_file_tools(root: Path) -> list[Tool]:
         make_tool(
             read_file,
             "Читает текст UTF-8 по известному пути и возвращает его содержимое. "
-            "Пустая строка означает, что файл прочитан и пуст. "
-            "Если в файле больше 20 000 символов, возвращает начало текста с отметкой об обрезке.",
-            params={"path": "Путь к файлу от корня рабочей папки, например 'core/tools.py'."},
+            "Возвращает до 20 000 символов. Для длинного файла читай диапазоны строк.",
+            name="Read",
+            params={
+                "path": "Путь к файлу от корня рабочей папки, например 'core/tools.py'.",
+                "offset": "Номер первой строки, начиная с 1.",
+                "limit": "Максимальное число строк. 0 означает чтение до лимита символов.",
+            },
         ),
         make_tool(
             create_dir,
@@ -179,12 +262,26 @@ def make_file_tools(root: Path) -> list[Tool]:
             params={"path": "Путь к новой папке от корня рабочей папки, например 'notes' или 'core/examples'."},
         ),
         make_tool(
-            create_file,
-            "Создаёт новый текстовый файл UTF-8 в существующей папке и возвращает путь к нему. "
-            "Используй по явной просьбе пользователя создать файл. Если имя занято, возвращает ошибку.",
+            write_file,
+            "Записывает полный текст UTF-8 в файл. Создаёт файл в существующей папке. "
+            "Для существующего файла предпочитай Edit. Полная перезапись требует overwrite=true.",
+            name="Write",
             params={
                 "path": "Путь к новому файлу от корня рабочей папки, например 'core/notes.txt'.",
-                "content": "Точный текст файла. Если аргумент пропущен, файл будет пустым.",
+                "content": "Полное содержимое файла.",
+                "overwrite": "Разрешить полную перезапись существующего файла. По умолчанию false.",
+            },
+        ),
+        make_tool(
+            edit_file,
+            "Заменяет точный фрагмент текста UTF-8 в существующем файле. "
+            "Сначала прочитай файл через Read. По умолчанию требуется ровно одно совпадение.",
+            name="Edit",
+            params={
+                "path": "Путь к существующему файлу от корня рабочей папки.",
+                "old_string": "Исходный фрагмент с точными пробелами и переносами строк.",
+                "new_string": "Новый текст. Пустая строка удаляет фрагмент.",
+                "replace_all": "Заменить все совпадения. По умолчанию false.",
             },
         ),
     ]

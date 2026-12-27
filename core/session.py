@@ -1,9 +1,11 @@
-"""История разговора и запуск одного хода агента."""
+"""Conversation history and execution of an agent turn."""
 
 import json
 from collections.abc import Callable, Iterator
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
+from urllib.error import URLError
 
 from .agent_loop import ToolStatus, pending_tool_calls, run_agent
 from .compaction import compact_messages
@@ -15,6 +17,7 @@ from .localization import tr
 from .project_scope import ProjectScope
 from .tool_spec import Tool, make_tool
 from .trace import TurnTrace
+from .turn_input import TurnInput
 from .usage import TokenUsage, TurnUsage
 
 
@@ -188,12 +191,11 @@ class AgentSession:
             return tr("Для сжатия беседы нужен режим DeepSeek.", "Summarizing a conversation requires DeepSeek.")
         previous = self.summary
         start = previous.message_count if previous is not None else 0
-        # Последний завершённый ход остаётся в контексте дословно.
-        end = next(
-            (index for index in range(len(self.messages) - 1, start, -1) if self.messages[index]["role"] == "user"),
-            start,
+        # Keep the latest completed turn verbatim in the context.
+        end = self.turn_usage[-1].message_index if self.turn_usage else next(
+            (index for index in range(len(self.messages) - 1, start, -1) if self.messages[index]["role"] == "user"), start,
         )
-        if end == start:
+        if end <= start:
             return tr("Нечего сжимать. Для сводки нужен хотя бы один ход перед последним.",
                       "Nothing to summarize yet. At least one earlier turn is needed.")
 
@@ -264,6 +266,9 @@ class AgentSession:
         is_cancelled: Callable[[], bool] | None = None,
         on_usage: Callable[[TokenUsage | None], None] | None = None,
         on_compaction: Callable[[str], None] | None = None,
+        turn_input: TurnInput | None = None,
+        poll_input: Callable[[], None] | None = None,
+        on_steering: Callable[[], None] | None = None,
     ) -> str:
         command = text.split()
         continuing = bool(command) and command[0] == "/continue"
@@ -282,6 +287,11 @@ class AgentSession:
                 raise ValueError(self._pending_notice())
         elif pending is not None:
             raise ValueError(self._pending_notice())
+
+        if pending is not None and pending.queued_input and not stop:
+            if turn_input is None:
+                turn_input = TurnInput()
+            turn_input.restore(pending.queued_input)
 
         message_index = pending.message_index if pending is not None else len(self.messages)
         requests = next((entry.requests.copy() for entry in self.turn_usage if entry.message_index == message_index), [])
@@ -311,10 +321,14 @@ class AgentSession:
             self.pending_turn = state
             self.summary = summary
 
+        def checkpoint_state(running_tool_id: str | None = None) -> PendingTurn:
+            queued = turn_input.snapshot() if turn_input is not None else []
+            return PendingTurn(message_index, running_tool_id, tool_statuses.copy(), queued)
+
         def checkpoint(running_tool_id: str | None, status: ToolStatus | None) -> None:
             if status is not None:
                 tool_statuses[str(len(messages) - 1)] = status
-            persist(PendingTurn(message_index, running_tool_id, tool_statuses.copy()), self.summary)
+            persist(checkpoint_state(running_tool_id), self.summary)
 
         lock = self.store.lock_turn(self.conversation) if self.store is not None and self.conversation else nullcontext()
         with lock:
@@ -329,7 +343,7 @@ class AgentSession:
                         on_compaction(tr("Автосжатие не удалось. Продолжаю с обычным окном контекста.",
                                          "Automatic compaction failed. Continuing with the regular context window."))
                     return None
-                persist(PendingTurn(message_index, tool_statuses=tool_statuses.copy()), summary)
+                persist(checkpoint_state(), summary)
                 if on_compaction is not None:
                     on_compaction(tr("История автоматически сжата.", "Conversation compacted automatically."))
                 return summary
@@ -366,13 +380,23 @@ class AgentSession:
                     })
                     tool_statuses[str(len(messages) - 1)] = "unknown"
                 checkpoint(None, None)
-                answer = run_agent(
-                    self.llm, self._system_for_request, messages, self.tools,
-                    max_tokens=self.max_tokens, context_limit=self.context_limit, summary=self.summary,
-                    on_reasoning=on_reasoning, on_text_delta=on_text_delta, on_tool_call=on_tool_call,
-                    on_tool_result=on_tool_result, approve_tool_call=approve_tool_call, on_usage=record_usage,
-                    on_checkpoint=checkpoint, is_cancelled=is_cancelled, trace=trace,
-                    auto_compact=auto_compact if self.compaction_enabled else None,
-                )
+                try:
+                    answer = run_agent(
+                        self.llm, self._system_for_request, messages, self.tools,
+                        max_tokens=self.max_tokens, context_limit=self.context_limit, summary=self.summary,
+                        on_reasoning=on_reasoning, on_text_delta=on_text_delta, on_tool_call=on_tool_call,
+                        on_tool_result=on_tool_result, approve_tool_call=approve_tool_call, on_usage=record_usage,
+                        on_checkpoint=checkpoint, is_cancelled=is_cancelled, trace=trace,
+                        auto_compact=auto_compact if self.compaction_enabled else None,
+                        turn_input=turn_input, poll_input=poll_input, on_steering=on_steering,
+                        current_turn_start=message_index,
+                    )
+                except (KeyboardInterrupt, LLMError, URLError):
+                    if turn_input is not None:
+                        queued = turn_input.close()
+                        if queued and self.pending_turn is not None:
+                            messages[:] = self.messages
+                            persist(replace(self.pending_turn, queued_input=queued), self.summary)
+                    raise
                 persist(None, self.summary)
         return answer

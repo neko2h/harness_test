@@ -1,4 +1,4 @@
-"""Поиск по сообщениям текущей беседы."""
+"""Search messages in the current conversation."""
 
 import re
 

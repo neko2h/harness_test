@@ -1,10 +1,11 @@
-"""Терминальный чат агента. Запуск из корня: python3 main.py."""
+"""Terminal chat for the agent. Run python3 main.py from the repository root."""
 
 import json
 import os
 import re
 import sys
 from pathlib import Path
+from select import select
 from time import monotonic
 
 from dotenv import dotenv_values
@@ -17,7 +18,7 @@ except ModuleNotFoundError as exc:
         raise
     Console = Markdown = None
 
-from core.approvals import ApprovalChoice, TurnApprovals, parse_approval
+from core.approvals import ApprovalChoice, TurnApprovals, explicit_approval
 from core.bash_tool import make_bash_tool
 from core.context_settings import ContextSettings
 from core.conversations import ConversationStore
@@ -31,6 +32,7 @@ from core.reasoning_settings import ReasoningSettings
 from core.session import AgentSession
 from core.tool_spec import make_tool
 from core.tools import make_curl_tool, make_file_tools
+from core.turn_input import TurnInput
 from core.usage import TokenUsage, format_turn_time, format_turn_usage
 
 
@@ -159,6 +161,7 @@ def main():
     console = Console(no_color=not use_color) if terminal and Console is not None else None
     stream_line_open = False
     streamed_reply = False
+    turn_input: TurnInput | None = None
 
     def print_block(text, color=None):
         block = TERMINAL_CONTROLS.sub("", text)
@@ -213,12 +216,34 @@ def main():
             print(tr(f"a — разрешить до конца хода: {group}", f"a — allow for this turn: {group}"),
                   file=sys.stderr, flush=True)
         options = "y/a/N" if group is not None else "y/N"
-        print(tr(f"Разрешить {call.name}? [{options}] ", f"Allow {call.name}? [{options}] "),
+        print(tr(f"Разрешить {call.name}? [{options}] или введи уточнение: ",
+                 f"Allow {call.name}? [{options}] or type a task update: "),
               end="", file=sys.stderr, flush=True)
         try:
-            return parse_approval(input())
+            text = input().strip()
         except EOFError:
             return "deny"
+        choice = explicit_approval(text)
+        if choice is not None:
+            return choice
+        if turn_input is not None:
+            turn_input.submit(text)
+        return "deny"
+
+    def poll_turn_input() -> None:
+        if turn_input is None:
+            return
+        try:
+            ready, _, _ = select([sys.stdin], [], [], 0)
+            if ready and (text := input().strip()):
+                turn_input.submit(text)
+        except (EOFError, OSError, TypeError, ValueError):
+            return
+
+    def show_steering() -> None:
+        nonlocal streamed_reply
+        close_stream_line()
+        streamed_reply = False
 
     def show_reasoning(text):
         close_stream_line()
@@ -293,6 +318,7 @@ def main():
             if text == "/compact":
                 answer = session.compact(on_usage=usage.append)
             else:
+                turn_input = TurnInput() if interactive else None
                 answer = session.send(
                     text,
                     on_reasoning=show_reasoning,
@@ -302,6 +328,9 @@ def main():
                     approve_tool_call=TurnApprovals(project_scope, approve_tool_call),
                     on_usage=usage.append,
                     on_compaction=print_block,
+                    turn_input=turn_input,
+                    poll_input=poll_turn_input if interactive else None,
+                    on_steering=show_steering,
                 )
         except KeyboardInterrupt:
             close_stream_line()

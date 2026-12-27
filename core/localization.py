@@ -1,4 +1,4 @@
-"""Выбор языка интерфейса и статические переводы."""
+"""Interface language settings and translations."""
 
 import json
 from contextvars import ContextVar
@@ -40,6 +40,8 @@ def tr(russian: str, english: str) -> str:
 def format_tool_status(status: str, size: int) -> str:
     if status == "ok":
         return tr(f"успешно, символов: {size}", f"succeeded, {size} characters")
+    if status == "skipped":
+        return tr("пропущен", "skipped")
     return tr("отказ", "denied") if status == "denied" else tr("ошибка", "error")
 
 

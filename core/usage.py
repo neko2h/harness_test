@@ -1,4 +1,4 @@
-"""Статистика токенов и времени за один ход."""
+"""Token and timing statistics for a single turn."""
 
 from dataclasses import dataclass
 from datetime import datetime

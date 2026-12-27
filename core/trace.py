@@ -1,4 +1,4 @@
-"""Локальная трассировка ходов беседы."""
+"""Local tracing for conversation turns."""
 
 import json
 import logging
@@ -27,7 +27,7 @@ class TurnTrace:
         try:
             with self.path.open("a+b") as file:
                 flock(file, LOCK_EX)
-                # Отделяем оборванную запись, если процесс завершился посреди записи строки.
+                # Separate a partial record if the process exited while writing it.
                 end = file.seek(0, 2)
                 if end:
                     file.seek(end - 1)

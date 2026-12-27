@@ -1,4 +1,4 @@
-"""Сжатие старых сообщений отдельными запросами к модели."""
+"""Summarize earlier messages in separate model requests."""
 
 import json
 from collections.abc import Callable
@@ -44,7 +44,7 @@ def compact_messages(
                 "Для сводки не хватает места в контексте. Увеличь /limit.",
                 "There is not enough context space for a summary. Increase /limit.",
             ))
-        # Один символ истории занимает до четырёх байтов с учётом JSON.
+        # Allow up to four bytes per history character for JSON encoding.
         end = min(offset + budget // 4, len(history))
         if end < len(history):
             boundary = history.rfind("\n", (offset + end) // 2, end)

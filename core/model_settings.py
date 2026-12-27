@@ -1,4 +1,4 @@
-"""Локальный выбор модели DeepSeek."""
+"""Local DeepSeek model selection."""
 
 import json
 from pathlib import Path

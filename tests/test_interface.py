@@ -88,6 +88,44 @@ class InterfaceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Message 1 · You · hello", output.getvalue())
         self.assertEqual(ContextSettings(self.root / ".settings" / "context.json").limit, 400_000)
 
+    async def test_textual_new_clears_transcript_and_usage_footer(self):
+        store = ConversationStore(self.root / "state")
+        agent = AgentSession(ScriptedLLM([Reply("previous answer", usage=TokenUsage(200, 30))]), "", [], store=store)
+        agent.send("previous request")
+        app = AgentTerminal(agent)
+        async with app.run_test() as pilot:
+            app.prompt.value = "/resume 1"
+            await pilot.press("enter")
+            self.assertTrue(app.usage_status.display)
+            self.assertIn("previous answer", str(app.chat.children[-1].render()))
+            app.prompt.value = "/ne"
+            await pilot.pause()
+            self.assertIn("/new", [name for name, _ in app.command_matches])
+            app.prompt.value = "/new"
+            await pilot.press("enter")
+            self.assertEqual(len(app.chat.children), 1)
+            self.assertFalse(app.usage_status.display)
+            self.assertEqual(agent.messages, [])
+            self.assertEqual(agent.model_calls, 1)
+        self.assertEqual(len(store.list()), 1)
+
+    async def test_plain_cli_new_preserves_language_and_separates_history(self):
+        output = io.StringIO()
+        commands = ["/settings en", "old prompt", "/new", "/search old prompt", "new prompt", "/resume 2", "/exit"]
+        with (
+            patch.object(main, "__file__", str(self.root / "main.py")),
+            patch.dict(os.environ, {"DEEPSEEK_API_KEY": ""}),
+            patch("sys.stdin.isatty", return_value=False),
+            patch("builtins.input", side_effect=commands),
+            redirect_stdout(output),
+        ):
+            main.main()
+        self.assertIn("New conversation.", output.getvalue())
+        self.assertIn("No matches in this conversation.", output.getvalue())
+        self.assertIn("Resuming conversation “old prompt”.", output.getvalue())
+        store = ConversationStore(self.root / "state")
+        self.assertEqual([entry.title for entry in store.list()], ["new prompt", "old prompt"])
+
     async def test_usage_formats_k_units_cache_and_missing_calls(self):
         usage = format_turn_usage([None, TokenUsage(1600, 60, 1100)], total_calls=2000)
         for value in ("1.6k", "1.1k", "2k", "60"):

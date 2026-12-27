@@ -1,4 +1,4 @@
-"""Подбор последних полных ходов для запроса к модели."""
+"""Select recent complete turns for a model request."""
 
 import json
 from dataclasses import dataclass
@@ -13,12 +13,14 @@ class ContextSummary:
 
 
 def estimate_tokens(value: object) -> int:
-    # Консервативная оценка для текста и JSON без загрузки токенизатора.
+    # Estimate conservatively from serialized bytes without loading a tokenizer.
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
-def compaction_boundary(messages: list[dict], start: int, input_budget: int) -> int | None:
-    """Выбирает границу сводки перед недавними полными ходами."""
+def compaction_boundary(
+    messages: list[dict], start: int, input_budget: int, *, current_turn_start: int | None = None,
+) -> int | None:
+    """Choose a summary boundary before the most recent complete turns."""
     sizes = [estimate_tokens(message) + 1 for message in messages[start:]]
     if sum(sizes) <= input_budget * 0.85:
         return None
@@ -27,7 +29,7 @@ def compaction_boundary(messages: list[dict], start: int, input_budget: int) -> 
     boundary = None
     for index in range(len(messages) - 1, start - 1, -1):
         kept += sizes[index - start]
-        if messages[index]["role"] != "user":
+        if messages[index]["role"] != "user" or (current_turn_start is not None and index > current_turn_start):
             continue
         if kept > input_budget:
             break
@@ -37,7 +39,7 @@ def compaction_boundary(messages: list[dict], start: int, input_budget: int) -> 
     return boundary if boundary is not None and boundary > start else None
 
 
-def select_context(messages: list[dict], input_budget: int) -> list[dict]:
+def select_context(messages: list[dict], input_budget: int, *, current_turn_start: int | None = None) -> list[dict]:
     remaining = input_budget
     start = len(messages)
     for index in range(len(messages) - 1, -1, -1):
@@ -50,6 +52,6 @@ def select_context(messages: list[dict], input_budget: int) -> list[dict]:
                     "The current turn exceeds the context limit. Increase /limit or shorten the request.",
                 ))
             return messages[start:]
-        if message["role"] == "user":
+        if message["role"] == "user" and (current_turn_start is None or index <= current_turn_start):
             start = index
     return messages

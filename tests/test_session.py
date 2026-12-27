@@ -4,13 +4,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from core.conversations import ConversationStore
+from core.context_window import ContextSummary
+from core.conversations import ConversationStore, PendingTurn
 from core.llm import LLMError, Reply, ScriptedLLM, ToolCall
 from core.project_scope import ProjectScope
 from core.session import AgentSession
 from core.tool_spec import make_tool
 from core.tools import make_file_tools
-from core.usage import TokenUsage
+from core.usage import TokenUsage, TurnUsage
 
 
 class SessionTests(unittest.TestCase):
@@ -27,6 +28,41 @@ class SessionTests(unittest.TestCase):
             ScriptedLLM(script), "Test instructions", self.file_tools if tools is None else tools,
             store=self.store, project_scope=self.scope, **options,
         )
+
+    def test_new_conversation_detaches_old_checkpoint_and_restores_it_on_resume(self):
+        (self.root / "project").mkdir()
+        history = [
+            {"role": "user", "content": "old request"},
+            {"role": "assistant", "content": "old answer"},
+            {"role": "user", "content": "paused request"},
+        ]
+        summary = ContextSummary(2, "old summary")
+        usage = [TurnUsage(0, [TokenUsage(200, 30)])]
+        pending = PendingTurn(2)
+        old = self.store.save(None, history, usage, summary=summary, project="project", pending_turn=pending)
+        agent = self.session([Reply("new answer")], context_limit=400_000)
+        agent.resume(1)
+        agent.new_conversation()
+
+        self.assertIsNone(agent.conversation)
+        self.assertIsNone(agent.pending_turn)
+        self.assertIsNone(agent.summary)
+        self.assertIsNone(agent.project_path)
+        self.assertEqual(agent.last_saved_usage, [])
+        self.assertEqual(agent.context_limit, 400_000)
+        self.assertEqual(agent.model_calls, 0)
+        self.assertEqual(self.store.list(), [old])
+
+        agent.send("new request")
+        self.assertNotEqual(agent.conversation.id, old.id)
+        self.assertEqual([message["content"] for message in agent.messages], ["new request", "new answer"])
+        agent.resume(2)
+        self.assertEqual(agent.messages, history)
+        self.assertEqual(agent.summary, summary)
+        self.assertEqual(agent.pending_turn, pending)
+        self.assertEqual(agent.turn_usage, usage)
+        self.assertEqual(agent.project_path, "project")
+        self.assertEqual(agent.model_calls, 1)
 
     def test_interrupted_round_restores_edit_and_runs_remaining_check(self):
         source = self.root / "health.py"

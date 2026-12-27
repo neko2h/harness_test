@@ -1,4 +1,4 @@
-"""Локальная настройка бюджета контекста."""
+"""Local context budget settings."""
 
 import json
 from pathlib import Path

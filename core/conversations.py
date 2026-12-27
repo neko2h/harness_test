@@ -1,4 +1,4 @@
-"""Локальное хранилище бесед и их индекс."""
+"""Local conversation storage and index."""
 
 from __future__ import annotations
 
@@ -33,6 +33,7 @@ class PendingTurn:
     message_index: int
     running_tool_id: str | None = None
     tool_statuses: dict[str, str] = field(default_factory=dict)
+    queued_input: list[str] = field(default_factory=list)
 
 
 class ConversationStore:
@@ -149,7 +150,7 @@ class ConversationStore:
             try:
                 self._write_index([entry, *(item for item in conversations if item.id != conversation_id)])
             except OSError:
-                # История уже сохранена. Следующий /resume восстановит индекс.
+                # History is already saved. The next /resume will rebuild the index.
                 pass
         return entry
 

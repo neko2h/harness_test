@@ -1,4 +1,4 @@
-"""Локальные настройки отображения чата."""
+"""Local chat display settings."""
 
 import json
 from pathlib import Path

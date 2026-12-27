@@ -1,4 +1,4 @@
-"""Описание инструментов и проверка аргументов агентного цикла."""
+"""Tool schemas and argument validation for the agent loop."""
 
 import inspect
 from collections.abc import Callable
@@ -40,7 +40,7 @@ class Tool:
 def make_tool(
     fn: Callable[..., str], description: str, *, params: dict[str, str] | None = None, name: str | None = None,
 ) -> Tool:
-    """Строит JSON Schema из именованных параметров Python-функции."""
+    """Build a JSON schema from the named parameters of a Python function."""
     annotations = get_type_hints(fn)
     descriptions = params or {}
     properties = {}

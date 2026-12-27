@@ -1,4 +1,4 @@
-"""Подтверждаемый запуск Bash в локальной песочнице bubblewrap."""
+"""Run Bash in a local Bubblewrap sandbox after approval."""
 
 import os
 import shutil

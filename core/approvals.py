@@ -1,4 +1,4 @@
-"""Подтверждения инструментов в пределах одного пользовательского хода."""
+"""Tool approvals scoped to a single user turn."""
 
 from collections.abc import Callable
 from pathlib import Path
@@ -12,13 +12,19 @@ from .project_scope import ProjectScope
 ApprovalChoice = Literal["once", "group", "deny"]
 
 
-def parse_approval(text: str) -> ApprovalChoice:
+def explicit_approval(text: str) -> ApprovalChoice | None:
     answer = text.strip().casefold()
     if answer in {"y", "yes", "д", "да"}:
         return "once"
     if answer in {"a", "all", "г", "группа"}:
         return "group"
-    return "deny"
+    if answer in {"", "n", "no", "н", "нет"}:
+        return "deny"
+    return None
+
+
+def parse_approval(text: str) -> ApprovalChoice:
+    return explicit_approval(text) or "deny"
 
 
 class TurnApprovals:

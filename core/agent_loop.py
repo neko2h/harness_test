@@ -1,4 +1,4 @@
-"""Минимальный цикл агента с локальными инструментами."""
+"""Agent loop for running local tools."""
 
 import json
 from collections.abc import Callable
@@ -10,10 +10,11 @@ from .llm import LLM, LLMError, ToolCall, complete_with_usage
 from .localization import tr
 from .tool_spec import MAX_TOOL_REASON_LENGTH, Tool, validate_args
 from .trace import TurnTrace
+from .turn_input import TurnInput
 from .usage import TokenUsage
 
 
-ToolStatus = Literal["ok", "denied", "error"]
+ToolStatus = Literal["ok", "denied", "error", "skipped"]
 _REPEAT_FAILURE_LIMIT = 3
 
 
@@ -62,11 +63,15 @@ def run_agent(
     on_usage: Callable[[TokenUsage | None], None] | None = None,
     on_round_complete: Callable[[], None] | None = None,
     on_checkpoint: Callable[[str | None, ToolStatus | None], None] | None = None,
+    turn_input: TurnInput | None = None,
+    poll_input: Callable[[], None] | None = None,
+    on_steering: Callable[[], None] | None = None,
+    current_turn_start: int | None = None,
     auto_compact: Callable[[int], ContextSummary | None] | None = None,
     is_cancelled: Callable[[], bool] | None = None,
     trace: TurnTrace | None = None,
 ) -> str:
-    """Дополняет историю, выполняя только подтверждённые вызовы инструментов."""
+    """Extend the conversation with the results of approved tool calls."""
     tools_by_name = {tool.name: tool for tool in tools}
     trace = trace if trace is not None else TurnTrace(None)
     schemas = [tool.schema() for tool in tools_by_name.values()]
@@ -75,6 +80,34 @@ def run_agent(
     calls = pending_tool_calls(messages)
     last_failure: tuple[str, str, str] | None = None
     failure_count = 0
+
+    def has_input() -> bool:
+        if poll_input is not None:
+            poll_input()
+        return turn_input is not None and turn_input.has_pending()
+
+    def apply_input(*, finishing: bool = False) -> bool:
+        if turn_input is None:
+            return False
+        if poll_input is not None:
+            poll_input()
+        queued = turn_input.take(finish_if_empty=finishing)
+        if not queued:
+            return False
+        with trace.span("steering", count=len(queued)):
+            messages.extend({"role": "user", "content": text} for text in queued)
+            if on_checkpoint is not None:
+                on_checkpoint(None, None)
+            if on_steering is not None:
+                on_steering()
+        return True
+
+    def skip_for_input(event: dict) -> tuple[ToolStatus, str]:
+        event["skipped_for_steering"] = True
+        return "skipped", tr(
+            "Вызов не запущен: пользователь уточнил задачу. Учти его сообщение и заново выбери следующее действие.",
+            "Call not started because the user updated the task. Use their message to choose the next action.",
+        )
 
     def execute_tool(call: ToolCall, event: dict, tool_step: int) -> tuple[ToolStatus, str]:
         try:
@@ -93,6 +126,9 @@ def run_agent(
             validate_args(tool, arguments)
             with trace.span("approval", tool=tool.name, tool_step=tool_step) as approval:
                 allowed = approve_tool_call is not None and approve_tool_call(call)
+                if has_input():
+                    approval["status"] = "skipped"
+                    return skip_for_input(event)
                 approval["status"] = "allowed" if allowed else "denied"
         except Exception as exc:
             event["error_type"] = type(exc).__name__
@@ -107,6 +143,8 @@ def run_agent(
             raise KeyboardInterrupt
         if on_checkpoint is not None:
             on_checkpoint(call.id, None)
+        if has_input():
+            return skip_for_input(event)
         started = monotonic()
         try:
             result = tool.fn(**arguments)
@@ -124,6 +162,10 @@ def run_agent(
             raise KeyboardInterrupt
         warned = failure_count >= _REPEAT_FAILURE_LIMIT
         if not calls:
+            if apply_input():
+                last_failure = None
+                failure_count = 0
+                warned = False
             request_system = system() if callable(system) else system
             input_budget = None
             if context_limit is not None:
@@ -134,7 +176,9 @@ def run_agent(
                 }
                 input_budget = context_limit - max_tokens - estimate_tokens(fixed_input) - 128
                 if auto_compact is not None:
-                    boundary = compaction_boundary(messages, summarized_messages, input_budget)
+                    boundary = compaction_boundary(
+                        messages, summarized_messages, input_budget, current_turn_start=current_turn_start,
+                    )
                     if boundary is not None:
                         updated = auto_compact(boundary)
                         if updated is None:
@@ -144,18 +188,22 @@ def run_agent(
                             summary_message = _summary_message(updated)
                             fixed_input["summary"] = summary_message
                             input_budget = context_limit - max_tokens - estimate_tokens(fixed_input) - 128
+            if has_input():
+                continue
             recent = messages[summarized_messages:] if summarized_messages else messages
             request_summary = summary_message
             context = recent
             if input_budget is not None:
+                recent_turn_start = current_turn_start - summarized_messages if current_turn_start is not None else None
                 try:
-                    context = select_context(recent, input_budget)
+                    context = select_context(recent, input_budget, current_turn_start=recent_turn_start)
                 except ValueError:
                     if request_summary is None:
                         raise
-                    # Отдаём приоритет текущему ходу, если для сводки уже нет места.
+                    # Prioritize the current turn when the summary no longer fits.
                     context = select_context(
                         recent, input_budget + estimate_tokens(request_summary) - estimate_tokens(None),
+                        current_turn_start=recent_turn_start,
                     )
                     request_summary = None
             if request_summary is not None:
@@ -171,6 +219,10 @@ def run_agent(
             if on_reasoning is not None and reply.reasoning_content:
                 on_reasoning(reply.reasoning_content)
             if not calls:
+                if apply_input(finishing=True):
+                    last_failure = None
+                    failure_count = 0
+                    continue
                 if not reply.text and reply.stop_reason == "length":
                     raise LLMError(tr(
                         "Модель достигла лимита токенов до итогового ответа.",
@@ -188,7 +240,9 @@ def run_agent(
                 if on_tool_call is not None:
                     on_tool_call(call)
                 signature = (call.name, json.dumps(call.tool_arguments, sort_keys=True, ensure_ascii=False))
-                if stopped:
+                if has_input():
+                    status, result = skip_for_input(event)
+                elif stopped:
                     status = "error"
                     result = tr("Вызов пропущен после остановки хода.", "Call skipped because the turn was stopped.")
                     event["skipped_after_repeat"] = True
@@ -232,6 +286,11 @@ def run_agent(
             if on_tool_result is not None:
                 on_tool_result(call, status, result)
         if stopped:
+            if apply_input(finishing=True):
+                last_failure = None
+                failure_count = 0
+                calls = []
+                continue
             answer = tr(
                 "Ход остановлен: модель снова запросила вызов, который трижды подряд завершился одинаковой ошибкой.",
                 "Turn stopped: the model requested a call again after it failed three times in a row with the same error.",

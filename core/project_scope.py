@@ -1,4 +1,4 @@
-"""Выбранная папка проекта для беседы и её песочницы."""
+"""Project directory for the conversation and its sandbox."""
 
 import json
 import os
@@ -43,7 +43,7 @@ class ProjectScope:
         )
 
     def read_instructions(self) -> tuple[str, str, bool] | None:
-        """Читает инструкции из корня текущей рабочей папки."""
+        """Read instructions from the root of the current working directory."""
         try:
             directory = self.root
             project = self.path
@@ -100,7 +100,7 @@ class ProjectScope:
                 pass
             return
 
-        # Старые беседы ещё не содержат отдельного поля проекта.
+        # Older conversations lack a dedicated project field.
         completed: set[str] = set()
         for message in reversed(messages):
             if message["role"] == "tool" and message["content"].startswith(

@@ -1,4 +1,4 @@
-"""Фабрика локальных инструментов для агентного цикла."""
+"""Create local tools for the agent loop."""
 
 import os
 import re
@@ -65,7 +65,7 @@ def make_curl_tool() -> Tool:
 def make_file_tools(
     root: Path, *, exclude: tuple[Path, ...] = (), project_scope: ProjectScope | None = None,
 ) -> list[Tool]:
-    """Создаёт инструменты для работы с файлами в пределах заданной папки."""
+    """Create file tools scoped to the specified directory."""
     root = Path(root).resolve()
     excluded = {path for entry in exclude for path in (entry.absolute(), entry.resolve())}
     root.mkdir(parents=True, exist_ok=True)

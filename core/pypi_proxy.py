@@ -1,4 +1,4 @@
-"""Локальный прокси к индексу и файлам PyPI."""
+"""Local proxy for the PyPI index and package files."""
 
 import http.client
 import ipaddress
@@ -51,7 +51,7 @@ def _rewrite_index(data: bytes) -> bytes:
 
 @contextmanager
 def _request(host: str, path: str, *, accept: str) -> Iterator[http.client.HTTPResponse]:
-    # Подключаемся к уже проверенному публичному адресу, сохраняя проверку имени TLS.
+    # Connect to the validated public address while preserving TLS hostname verification.
     for _, _, _, _, address in socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM):
         ip = ipaddress.ip_address(address[0])
         if not ip.is_global or ip.is_multicast:
@@ -105,7 +105,7 @@ class _PyPIHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             return
         except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
-            # После отправки заголовков обрываем неполную загрузку.
+            # Close an incomplete download once the headers have been sent.
             if not self.started_response:
                 self.send_error(502)
 

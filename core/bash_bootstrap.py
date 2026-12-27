@@ -1,4 +1,4 @@
-"""Подготовка доверенного сетевого моста перед запуском команды в песочнице."""
+"""Set up the trusted network relay before running a sandboxed command."""
 
 import ctypes
 import errno

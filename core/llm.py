@@ -1,4 +1,4 @@
-"""Сообщения агента и HTTP-клиент DeepSeek."""
+"""Agent messages and the DeepSeek HTTP client."""
 
 import json
 from collections.abc import Callable, Iterable, Iterator
@@ -131,7 +131,7 @@ class DeepSeekLLM:
         history = [{"role": "system", "content": system}] if system else []
         thinking = self.reasoning is None or self.reasoning.enabled
         if thinking and tools:
-            # У ответов, сохранённых без thinking, нет поля reasoning_content.
+            # Replies saved with thinking disabled have no reasoning_content field.
             messages = [
                 {"reasoning_content": "", **message} if message["role"] == "assistant" else message
                 for message in messages

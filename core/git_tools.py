@@ -1,4 +1,4 @@
-"""Чтение Git из рабочей папки текущей беседы."""
+"""Read-only Git tools for the current conversation's working directory."""
 
 import os
 import selectors

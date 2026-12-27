@@ -1,4 +1,4 @@
-"""Атомарная запись локальных JSON-файлов."""
+"""Write local JSON files atomically."""
 
 import json
 from pathlib import Path

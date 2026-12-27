@@ -1,4 +1,4 @@
-"""Локальные настройки рассуждений модели."""
+"""Local model reasoning settings."""
 
 import json
 from pathlib import Path

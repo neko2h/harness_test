@@ -1,4 +1,4 @@
-"""Интерактивный терминал со сворачиваемыми рассуждениями и вызовами инструментов."""
+"""Interactive terminal with collapsible reasoning and tool calls."""
 
 import asyncio
 import json
@@ -18,7 +18,7 @@ from textual.timer import Timer
 from textual.widget import Widget
 from textual.widgets import Collapsible, Input, OptionList, Static
 
-from .approvals import ApprovalChoice, TurnApprovals, parse_approval
+from .approvals import ApprovalChoice, TurnApprovals, explicit_approval
 from .context_settings import CONTEXT_LIMITS, ContextSettings
 from .display_settings import DisplaySettings
 from .llm import DeepSeekLLM, ScriptedLLM, ToolCall
@@ -26,6 +26,7 @@ from .localization import COMMAND_LABELS, LANGUAGES, LANGUAGE_LABELS, LocaleSett
 from .model_settings import MODEL_IDS, MODEL_NAMES, ModelSettings
 from .reasoning_settings import EFFORT_LEVELS, ReasoningSettings
 from .session import AgentSession
+from .turn_input import TurnInput
 from .usage import TokenUsage, format_turn_time, format_turn_usage
 
 
@@ -128,6 +129,7 @@ class AgentTerminal(App[None]):
         if locale_settings is not None:
             locale_settings.activate()
         self.turn: Event | None = None
+        self.turn_input: TurnInput | None = None
         self.approval: asyncio.Future[ApprovalChoice] | None = None
         self.active_tool: Collapsible | None = None
         self.active_tool_result: Static | None = None
@@ -297,9 +299,17 @@ class AgentTerminal(App[None]):
             await self.action_quit()
             return
         if self.approval is not None:
-            self.resolve_approval(parse_approval(text))
+            choice = explicit_approval(text)
+            if choice is not None:
+                self.resolve_approval(choice)
+            elif self.queue_steering(text):
+                self.resolve_approval("deny")
             return
-        if not text or self.turn is not None:
+        if self.turn is not None:
+            if text:
+                self.queue_steering(text)
+            return
+        if not text:
             return
 
         if text == "/new":
@@ -323,14 +333,32 @@ class AgentTerminal(App[None]):
         if text.split(maxsplit=1)[0] != "/continue":
             user_label = tr("Ты", "You")
             self.append(Static(Text(f"{user_label} › {TERMINAL_CONTROLS.sub('', text)}", style="bold"), classes="message"))
-        self.prompt.disabled = True
+        self.turn_input = None if text == "/compact" or text.split() == ["/continue", "stop"] else TurnInput()
+        self.prompt.disabled = self.turn_input is None
+        if self.turn_input is not None:
+            self.prompt.placeholder = tr("Уточнить задачу ›", "Update the task ›")
         status = (
             tr("Сжимаю историю…", "Summarizing conversation…")
             if text == "/compact" else tr("Выполняется запрос…", "Working…")
         )
         self.set_status(status, spinning=True)
         self.turn = Event()
-        Thread(target=copy_context().run, args=(self.run_turn, text, self.turn), daemon=True).start()
+        Thread(target=copy_context().run, args=(self.run_turn, text, self.turn, self.turn_input), daemon=True).start()
+
+    def queue_steering(self, text: str) -> bool:
+        if text.split(maxsplit=1)[0] in self.commands:
+            self.append(Static(tr("Эта команда доступна после завершения хода.",
+                                  "This command is available after the current turn."), classes="message"))
+            return False
+        if (
+            self.turn_input is None or self.turn is None or self.turn.is_set()
+            or not self.turn_input.submit(text)
+        ):
+            self.prompt.value = text
+            return False
+        self.append(Static(Text(f"{tr('Уточнение', 'Update')} › {TERMINAL_CONTROLS.sub('', text)}", style="bold"),
+                           classes="message"))
+        return True
 
     def handle_settings(self, text: str) -> bool:
         settings = self.locale_settings
@@ -498,6 +526,8 @@ class AgentTerminal(App[None]):
         )
 
     async def ask_approval(self, call: ToolCall, group: str | None) -> ApprovalChoice:
+        if self.turn_input is not None and self.turn_input.has_pending():
+            return "deny"
         approval = asyncio.get_running_loop().create_future()
         self.approval = approval
         options = "y/a/N" if group is not None else "y/N"
@@ -508,9 +538,10 @@ class AgentTerminal(App[None]):
         self.approval_reason.update(reason)
         self.approval_reason.display = True
         self.prompt.placeholder = (
-            tr("y — один раз · a — группу до конца хода · Enter — отказать",
-               "y — once · a — allow group for this turn · Enter — deny")
-            if group is not None else tr("y или да — разрешить · Enter — отказать", "y — allow · Enter — deny")
+            tr("y — один раз · a — группу до конца хода · Enter — отказать · текст — уточнить",
+               "y — once · a — allow group for this turn · Enter — deny · text — update")
+            if group is not None else tr("y — разрешить · Enter — отказать · текст — уточнить",
+                                         "y — allow · Enter — deny · text — update")
         )
         self.prompt.disabled = False
         self.prompt.focus()
@@ -520,7 +551,8 @@ class AgentTerminal(App[None]):
         approval, self.approval = self.approval, None
         self.approval_reason.display = False
         if approval is not None and not approval.done():
-            self.prompt.disabled = True
+            self.prompt.disabled = self.turn_input is None or (self.turn is not None and self.turn.is_set())
+            self.prompt.placeholder = tr("Уточнить задачу ›", "Update the task ›")
             self.set_status(tr("Выполняется запрос…", "Working…"), spinning=True)
             approval.set_result(choice)
 
@@ -529,6 +561,7 @@ class AgentTerminal(App[None]):
             self.exit()
             return
         self.turn.set()
+        self.prompt.disabled = True
         self.resolve_approval("deny")
         self.set_status(tr("Остановка запроса…", "Stopping…"), spinning=True)
 
@@ -620,6 +653,7 @@ class AgentTerminal(App[None]):
             self.append(Static(Text(tr("Агент", "Agent"), style="bold")), Static(Markdown(answer), classes="message"))
         self.append(Static(timing, classes="turn-time", markup=False))
         self.turn = None
+        self.turn_input = None
         self.active_tool = None
         self.active_tool_result = None
         self.set_status()
@@ -627,7 +661,7 @@ class AgentTerminal(App[None]):
         self.prompt.disabled = False
         self.prompt.focus()
 
-    def run_turn(self, text: str, cancel: Event) -> None:
+    def run_turn(self, text: str, cancel: Event, turn_input: TurnInput | None = None) -> None:
         started_at = monotonic()
         usage: list[TokenUsage | None] = []
 
@@ -652,6 +686,8 @@ class AgentTerminal(App[None]):
                     is_cancelled=cancel.is_set,
                     on_usage=usage.append,
                     on_compaction=lambda notice: relay(self.append, Static(Text(notice), classes="message")),
+                    turn_input=turn_input,
+                    on_steering=lambda: relay(self.finish_stream),
                 )
         except KeyboardInterrupt:
             answer, error = tr("Запрос остановлен.", "Request stopped."), True
@@ -659,5 +695,7 @@ class AgentTerminal(App[None]):
             answer, error = f"{tr('Ошибка', 'Error')}\n{exc}", True
         else:
             error = False
+        if turn_input is not None:
+            turn_input.close()
         if self.is_running:
             self.call_from_thread(self.finish_turn, answer, error, usage, format_turn_time(started_at))

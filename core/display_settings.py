@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 from .json_files import write_json
+from .localization import tr
 
 
 class DisplaySettings:
@@ -32,10 +33,13 @@ class DisplaySettings:
             case ["off"]:
                 show_tokens = False
             case _:
-                raise ValueError("Команды отображения — /display, /display on, /display off.")
+                raise ValueError(tr("Команды отображения — /display, /display on, /display off.",
+                                    "Use /display, /display on, or /display off."))
 
         data = {**self._data, "show_tokens": show_tokens}
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_json(self.path, data)
         self._data = data
-        return "Токены отображаются." if show_tokens else "Токены скрыты."
+        return tr("Токены отображаются.", "Token statistics are visible.") if show_tokens else tr(
+            "Токены скрыты.", "Token statistics are hidden.",
+        )

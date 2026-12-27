@@ -5,6 +5,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import get_origin, get_type_hints
 
+from .localization import tr
 
 _JSON_TYPES = {str: "string", int: "integer", float: "number", bool: "boolean", list: "array", dict: "object"}
 MAX_TOOL_REASON_LENGTH = 300
@@ -66,11 +67,20 @@ def validate_args(tool: Tool, arguments: dict) -> None:
     properties = tool.parameters["properties"]
     missing = set(tool.parameters["required"]) - arguments.keys()
     if missing:
-        raise ValueError(f"Не хватает аргументов: {', '.join(sorted(missing))}.")
+        raise ValueError(tr(
+            f"Не хватает аргументов: {', '.join(sorted(missing))}.",
+            f"Missing arguments: {', '.join(sorted(missing))}.",
+        ))
     unknown = arguments.keys() - properties.keys()
     if unknown:
-        raise ValueError(f"Неизвестные аргументы: {', '.join(sorted(unknown))}.")
+        raise ValueError(tr(
+            f"Неизвестные аргументы: {', '.join(sorted(unknown))}.",
+            f"Unknown arguments: {', '.join(sorted(unknown))}.",
+        ))
     for name, value in arguments.items():
         expected = properties[name]["type"]
         if type(value) not in _ALLOWED_VALUES[expected]:
-            raise ValueError(f"Аргумент {name!r} должен иметь тип {expected}.")
+            raise ValueError(tr(
+                f"Аргумент {name!r} должен иметь тип {expected}.",
+                f"Argument {name!r} must have type {expected}.",
+            ))

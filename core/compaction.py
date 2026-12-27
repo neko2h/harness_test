@@ -3,8 +3,10 @@
 import json
 from collections.abc import Callable
 
+from .localization import tr
 from .context_window import estimate_tokens
 from .llm import LLM, LLMError, complete_with_usage
+from .trace import TurnTrace
 from .usage import TokenUsage
 
 
@@ -23,6 +25,7 @@ def compact_messages(
     llm: LLM, messages: list[dict], previous_summary: str, *, context_limit: int,
     on_usage: Callable[[TokenUsage | None], None],
     is_cancelled: Callable[[], bool] | None,
+    trace: TurnTrace | None = None,
 ) -> str:
     history = "\n".join(
         json.dumps({key: value for key, value in message.items() if key != "reasoning_content"}, ensure_ascii=False)
@@ -37,7 +40,10 @@ def compact_messages(
         request = {"role": "user", "content": prefix}
         budget = context_limit - SUMMARY_OUTPUT_TOKENS - 128 - estimate_tokens([SUMMARY_PROMPT, request])
         if budget < 4:
-            raise LLMError("Для сводки не хватает места в контексте. Увеличь /limit.")
+            raise LLMError(tr(
+                "Для сводки не хватает места в контексте. Увеличь /limit.",
+                "There is not enough context space for a summary. Increase /limit.",
+            ))
         # Один символ истории занимает до четырёх байтов с учётом JSON.
         end = min(offset + budget // 4, len(history))
         if end < len(history):
@@ -47,9 +53,10 @@ def compact_messages(
         request["content"] += history[offset:end]
         reply = complete_with_usage(
             llm, SUMMARY_PROMPT, [request], tools=None, max_tokens=SUMMARY_OUTPUT_TOKENS, on_usage=on_usage,
+            trace=trace,
         )
         if reply.tool_calls or reply.stop_reason == "length" or not reply.text.strip():
-            raise LLMError("Модель не вернула завершённую сводку.")
+            raise LLMError(tr("Модель не вернула завершённую сводку.", "The model did not return a complete summary."))
         summary = reply.text.strip()
         offset = end
     return summary

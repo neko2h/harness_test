@@ -8,6 +8,7 @@ from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryFile
 
+from .localization import tr
 from .project_scope import ProjectScope
 from .pypi_proxy import PYPI_ADDRESS, pypi_proxy
 from .tool_spec import Tool, make_tool
@@ -21,10 +22,10 @@ _OUTPUT_LIMIT = 20_000
 def make_bash_tool(project_scope: ProjectScope) -> Tool:
     def bash(command: str, pypi: bool = False) -> str:
         if not command.strip():
-            raise ValueError("Укажи команду Bash.")
+            raise ValueError(tr("Укажи команду Bash.", "Enter a Bash command."))
         bwrap = shutil.which("bwrap", path=os.defpath)
         if bwrap is None:
-            raise RuntimeError("Для Bash нужен bubblewrap (bwrap).")
+            raise RuntimeError(tr("Для Bash нужен bubblewrap (bwrap).", "Bash requires bubblewrap (bwrap)."))
 
         timeout = _PYPI_TIMEOUT if pypi else _TIMEOUT
         network: list[str] = []
@@ -36,7 +37,7 @@ def make_bash_tool(project_scope: ProjectScope) -> Tool:
                 local_socat = project_scope.root / ".settings" / "runtime" / "usr" / "bin" / "socat"
                 socat = shutil.which("socat", path=os.defpath) or shutil.which(str(local_socat))
                 if socat is None:
-                    raise RuntimeError("Для доступа к PyPI нужен socat.")
+                    raise RuntimeError(tr("Для доступа к PyPI нужен socat.", "PyPI access requires socat."))
                 socket_path = stack.enter_context(pypi_proxy())
                 network = [
                     "--ro-bind", socat, "/harness-socat",
@@ -94,11 +95,17 @@ def make_bash_tool(project_scope: ProjectScope) -> Tool:
                 if len(data) > _OUTPUT_LIMIT:
                     half = _OUTPUT_LIMIT // 2
                     output.seek(-half, os.SEEK_END)
-                    data = data[:half] + "\n…[середина вывода обрезана]…\n".encode() + output.read(half)
+                    data = data[:half] + tr(
+                        "\n…[середина вывода обрезана]…\n",
+                        "\n…[middle of output truncated]…\n",
+                    ).encode() + output.read(half)
         text = data.decode("utf-8", errors="replace")
         if exit_code is None:
-            raise RuntimeError(f"Команда остановлена по тайм-ауту ({timeout} с).\n{text}".rstrip())
-        result = f"Код выхода: {exit_code}\n{text}".rstrip()
+            raise RuntimeError(tr(
+                f"Команда остановлена по тайм-ауту ({timeout} с).\n{text}",
+                f"The command timed out after {timeout} seconds.\n{text}",
+            ).rstrip())
+        result = tr(f"Код выхода: {exit_code}\n{text}", f"Exit code: {exit_code}\n{text}").rstrip()
         if exit_code != 0:
             raise RuntimeError(result)
         return result
@@ -109,6 +116,9 @@ def make_bash_tool(project_scope: ProjectScope) -> Tool:
         "Укажи pypi=true для установки пакетов через локальный индекс pip. "
         "Прокси загружает данные по HTTPS только с pypi.org и files.pythonhosted.org. "
         "Команда запускается в активной папке проекта. Используй относительные пути. "
+        "Адрес 127.0.0.1 внутри команды доступен только в этой песочнице. "
+        "После завершения вызова фоновые процессы останавливаются. "
+        "Успешная HTTP-проверка внутри Bash не означает, что сервис доступен с хоста. "
         "Тайм-аут — 30 секунд без сети и 120 секунд с PyPI. "
         "Ненулевой код выхода и тайм-аут считаются ошибкой.",
         name="Bash",

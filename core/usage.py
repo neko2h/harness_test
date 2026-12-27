@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from time import monotonic
 
+from .localization import tr
 
 @dataclass(frozen=True)
 class TokenUsage:
@@ -30,7 +31,8 @@ def format_turn_usage(
         compact = f"{value / 1_000:.2f}".rstrip("0").rstrip(".")
         return f"{compact}k"
 
-    call_summary = f"Вызовов за ход {format_count(len(requests))} · за запуск {format_count(total_calls)}"
+    turn_calls, all_calls = format_count(len(requests)), format_count(total_calls)
+    call_summary = tr(f"Вызовов за ход {turn_calls} · за запуск {all_calls}", f"Calls this turn {turn_calls} · total {all_calls}")
     if not show_tokens:
         return call_summary
     reported = [usage for usage in requests if usage is not None]
@@ -40,14 +42,15 @@ def format_turn_usage(
     input_total = sum(usage.input_tokens for usage in reported)
     output_total = sum(usage.output_tokens for usage in reported)
     cache_counts = [usage.cached_input_tokens for usage in reported if usage.cached_input_tokens is not None]
-    parts = [call_summary, f"Вход {format_count(input_total)}"]
+    parts = [call_summary, f"{tr('Вход', 'Input')} {format_count(input_total)}"]
     if len(cache_counts) == len(reported):
-        parts.append(f"из кэша {format_count(sum(cache_counts))}")
-    parts.append(f"выход {format_count(output_total)}")
+        parts.append(f"{tr('из кэша', 'cached')} {format_count(sum(cache_counts))}")
+    parts.append(f"{tr('выход', 'output')} {format_count(output_total)}")
     if len(reported) < len(requests):
-        parts.append(f"данные по {len(reported)} из {len(requests)} вызовов")
+        parts.append(tr(f"данные по {len(reported)} из {len(requests)} вызовов",
+                        f"usage reported for {len(reported)} of {len(requests)} calls"))
     if len(requests) > 1 and (last := requests[-1]) is not None:
-        parts.append(f"вход последнего запроса {format_count(last.input_tokens)}")
+        parts.append(f"{tr('вход последнего запроса', 'last request input')} {format_count(last.input_tokens)}")
     return " · ".join(parts)
 
 
@@ -55,8 +58,9 @@ def format_turn_time(started_at: float) -> str:
     elapsed = int(monotonic() - started_at)
     hours, remainder = divmod(elapsed, 3600)
     minutes, seconds = divmod(remainder, 60)
+    units = ((hours, tr("ч", "h")), (minutes, tr("мин", "min")), (seconds, tr("с", "s")))
     duration = " ".join(
-        f"{value} {unit}" for value, unit in ((hours, "ч"), (minutes, "мин"), (seconds, "с"))
+        f"{value} {unit}" for value, unit in units
         if value
-    ) or "<1 с"
-    return f"Ход занял {duration} · {datetime.now():%H:%M}"
+    ) or tr("<1 с", "<1 s")
+    return f"{tr('Ход занял', 'Turn took')} {duration} · {datetime.now():%H:%M}"

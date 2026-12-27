@@ -2,10 +2,13 @@
 
 import json
 import os
+import stat
 from pathlib import Path
 
+from .localization import tr
 
 PRIVATE_NAMES = frozenset({".git", ".env", ".settings", ".aws", ".codex"})
+INSTRUCTIONS_LIMIT = 32 * 1024
 
 
 class ProjectScope:
@@ -19,20 +22,66 @@ class ProjectScope:
         return self.directory.relative_to(self.root).as_posix() if self.directory is not None else None
 
     def _checked_directory(self, path: str) -> Path:
-        directory = (self.root / path).resolve()
+        requested = self.root / path
+        directory = requested.resolve()
         if not directory.is_relative_to(self.root) or directory == self.root:
-            raise PermissionError("Выбери подпапку проекта внутри репозитория.")
-        if PRIVATE_NAMES.intersection(directory.relative_to(self.root).parts) or any(
+            raise PermissionError(tr("Выбери подпапку проекта внутри репозитория.", "Choose a project directory inside the repository."))
+        lexical = Path(os.path.abspath(requested))
+        if PRIVATE_NAMES.intersection(lexical.parts + directory.relative_to(self.root).parts) or any(
             directory.is_relative_to(item) for item in self.excluded
         ):
-            raise PermissionError("Эта папка зарезервирована приложением.")
+            raise PermissionError(tr("Эта папка зарезервирована приложением.", "This directory is reserved by the application."))
         if not directory.is_dir():
-            raise ValueError(f"Папка проекта {path!r} не найдена.")
+            raise ValueError(tr(f"Папка проекта {path!r} не найдена.", f"Project directory {path!r} was not found."))
         return directory
 
     def open_project(self, path: str) -> str:
         self.directory = self._checked_directory(path)
-        return f"Рабочая папка беседы — {self.path}/. В Bash используй пути относительно этой папки."
+        return tr(
+            f"Рабочая папка беседы — {self.path}/. Используй пути относительно этой папки.",
+            f"The conversation uses {self.path}/ as its working directory. Use paths relative to it.",
+        )
+
+    def read_instructions(self) -> tuple[str, str, bool] | None:
+        """Читает инструкции из корня текущей рабочей папки."""
+        try:
+            directory = self.root
+            project = self.path
+            if project is not None:
+                directory = self._checked_directory(project)
+                if directory != self.directory:
+                    return None
+
+            directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                for name in ("AGENTS.md", "AGENTS.MD"):
+                    try:
+                        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+                    except FileNotFoundError:
+                        continue
+                    with os.fdopen(fd, "rb") as file:
+                        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                            return None
+                        data = file.read(INSTRUCTIONS_LIMIT + 1)
+                    content = data[:INSTRUCTIONS_LIMIT].decode("utf-8-sig", errors="replace").strip()
+                    if content:
+                        source = (directory / name).relative_to(self.root).as_posix()
+                        return source, content, len(data) > INSTRUCTIONS_LIMIT
+                    return None
+            finally:
+                os.close(directory_fd)
+        except (OSError, RuntimeError, ValueError):
+            return None
+        return None
+
+    def file_path(self, path: str | Path) -> Path:
+        requested = Path(path)
+        if self.directory is None or requested.is_absolute():
+            return self.root / requested
+        prefix = self.directory.relative_to(self.root).parts
+        if requested.parts[:len(prefix)] == prefix:
+            return self.root / requested
+        return self.directory / requested
 
     def observe_change(self, path: Path) -> str:
         if self.directory is not None:
@@ -55,7 +104,8 @@ class ProjectScope:
         completed: set[str] = set()
         for message in reversed(messages):
             if message["role"] == "tool" and message["content"].startswith(
-                ("Создана папка ", "Создан файл ", "Перезаписан файл ", "Файл ")
+                ("Создана папка ", "Создан файл ", "Перезаписан файл ", "Файл ",
+                 "Created directory ", "Created file ", "Overwrote file ", "Updated file ")
             ):
                 completed.add(message["tool_call_id"])
             for call in reversed(message.get("tool_calls", [])):
@@ -72,24 +122,33 @@ class ProjectScope:
     def sandbox_paths(self) -> tuple[Path, list[str]]:
         path = self.path
         if path is None:
-            raise ValueError("Сначала создай или открой папку проекта.")
+            raise ValueError(tr("Сначала создай или открой папку проекта.", "Create or open a project directory first."))
         directory = self._checked_directory(path)
         if directory != self.directory:
-            raise PermissionError("Папка проекта изменилась. Открой её заново.")
+            raise PermissionError(tr("Папка проекта изменилась. Открой её заново.",
+                                     "The project directory changed. Open it again."))
 
         masks = []
-        for parent, directories, files in os.walk(directory):
+
+        def abort_walk(error: OSError) -> None:
+            raise error
+
+        for parent, directories, files in os.walk(directory, onerror=abort_walk):
             folder = Path(parent)
             for name in sorted(PRIVATE_NAMES.intersection(directories + files)):
                 source = folder / name
                 target = f"/project/{source.relative_to(directory).as_posix()}"
                 if source.is_symlink():
-                    raise PermissionError(f"Служебный путь {source.relative_to(directory)} является ссылкой.")
+                    relative = source.relative_to(directory)
+                    raise PermissionError(tr(f"Служебный путь {relative} является ссылкой.",
+                                             f"Reserved path {relative} is a symbolic link."))
                 if name in directories:
                     masks.extend(("--tmpfs", target, "--remount-ro", target))
                     directories.remove(name)
                 elif source.is_file():
                     masks.extend(("--ro-bind", "/dev/null", target))
                 else:
-                    raise PermissionError(f"Служебный путь {source.relative_to(directory)} нельзя скрыть.")
+                    relative = source.relative_to(directory)
+                    raise PermissionError(tr(f"Служебный путь {relative} нельзя скрыть.",
+                                             f"Reserved path {relative} cannot be hidden."))
         return directory, masks
